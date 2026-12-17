@@ -13,7 +13,7 @@ Usage:
     ste-lint.py --selftest
 
 Exit 1 when hard ("advisory-free") violations exceed the baseline (default 0).
-Advisory findings (passive voice, compound tenses) never fail the run.
+Advisory findings (passive voice, compound tenses, synonym rotation) never fail the run.
 Exit 2 on a usage error (unknown flag, bad value, unknown rule, unreadable file).
 """
 import argparse
@@ -28,14 +28,22 @@ import sys
 import tempfile
 import unicodedata
 
-# ponytail: regex heuristics, not a parser. No noun-cluster rule — needs POS
-# tagging to avoid constant false positives; add spaCy-backed rule if ever needed.
+# ponytail: the rules are regex heuristics with no part-of-speech tagging. The
+# Markdown handling below is a hand-written subset of CommonMark and GFM, not a
+# full parser. No noun-cluster rule — needs POS tagging to avoid constant false
+# positives; add spaCy-backed rule if ever needed.
 # No ellipsis rule by owner's choice: technical writing sometimes earns one.
 # Irregular past participles used by the present-perfect heuristic.
 IRREGULAR_PARTICIPLES = "given|taken|made|done|found|seen|known|shown|written|built|sent|set|run|read|kept|held|left|put|cut|hit|let|shut|split|spread|begun|become|come|gone|got|gotten|lost|met|paid|said|sold|told|thought|brought|bought|caught|taught|won|worn|torn|born|drawn|grown|thrown|flown|driven|risen|chosen|broken|spoken|frozen|hidden|ridden|forgotten|fallen|eaten|beaten|understood|stood|struck|stuck|swung|hung|led|fed|bled|fled|sped|bound|wound|dug|spun|slid|bit|lit|quit"
 
 # Preserve the original passive heuristic; perfects also include intransitive verbs.
 PASSIVE_PARTICIPLES = "given|taken|made|done|found|seen|known|shown|written|built|sent|set|run|read|kept|held|left|put"
+# Common words that end in "ed" or "en" and are no participle: "is red",
+# "is indeed", "have seven", "have open" are not passive or perfect forms.
+NOT_PARTICIPLES = (r"(?!(?:red|indeed|need|speed|feed|seed|bed|shed|hundred|sacred|naked|wicked|rugged"
+                   r"|embed|exceed|proceed|succeed|shred|seven|ten|eleven|\w+teen|open|even|often|then|when"
+                   r"|dozen|token|screen|green|children|women|men|golden|sudden|wooden|listen|happen"
+                   r"|garden|kitchen|citizen|alien|burden|oven|pen)\b)")
 # Up to two words may stand between the modal and "have": "may not",
 # "might already", "could not possibly", "may very well".
 MODAL_PERFECT_PREFIX = re.compile(
@@ -50,8 +58,11 @@ RULES = [
      re.compile(r";"),
      "STE bans the semicolon (Rule 8.1). Split into separate sentences."),
     ("phrasal-verb", "advisory-free",
-     re.compile(r"\b(spin(?:ning|s)? up|spun up|reach(?:ing|es|ed)? out|div(?:e|es|ing|ed) into|dove into|kick(?:ing|s|ed)? off|circl(?:e|es|ing|ed) back|touch(?:ing|es|ed)? base)\b", re.I),
-     "Soft phrasal verb. Use the single plain verb (start, contact, read, begin)."),
+     re.compile(r"\b(spin(?:ning|s)? up|spun up|reach(?:ing|es|ed)? out|div(?:e|es|ing|ed) into|dove into|kick(?:ing|s|ed)? off|circl(?:e|es|ing|ed) back|touch(?:ing|es|ed)? base"
+                r"|tak(?:e|es|ing|en) off|took off|figur(?:e|es|ing|ed) out|find(?:s|ing)? out|found out"
+                r"|(?:get(?:s|ting)?|got(?:ten)?) rid of|com(?:e|es|ing) up with|came up with"
+                r"|look(?:s|ing|ed)? into|wrap(?:s|ping|ped)? up|ramp(?:s|ing|ed)? up)\b", re.I),
+     "Phrasal verb (Rule 9.3). Use the single plain verb (start, contact, read, remove, find)."),
     ("marketing-adjective", "advisory-free",
      re.compile(r"\b(seamless(?:ly)?|robust(?:ly)?|cutting-edge|effortless(?:ly)?|blazing[- ]fast|world-class|state-of-the-art|game-chang(?:ing|er))\b", re.I),
      "Marketing adjective. Delete, or replace with the measurement that earns the claim."),
@@ -59,17 +70,20 @@ RULES = [
      re.compile(r"\b(perform|performs|performed|conduct|conducts|conducted|carry out|carries out|carried out)\s+(?:a|an|the)\s+\w+(?:tion|sion|ment|ance|ence|ysis)\b", re.I),
      "Action frozen into a noun. Use the verb (analyze, not perform an analysis of)."),
     ("passive-voice", "advisory",
-     re.compile(r"\b(is|are|was|were|been|being)\s+(\w+ed|" + PASSIVE_PARTICIPLES + r")\b(?!\s+(?:to|for|by)\s+\w+ing)", re.I),
+     re.compile(r"\b(is|are|was|were|been|being)\s+(" + NOT_PARTICIPLES + r"\w+ed|" + PASSIVE_PARTICIPLES + r")\b(?!\s+(?:to|for|by)\s+\w+ing)", re.I),
      "Possible passive voice. Name the actor and use an active verb, unless the actor is unknown or irrelevant."),
     ("present-perfect", "advisory",
      # modal + perfect infinitive ("may have failed") is a protected hedge, not present perfect
-     re.compile(r"(?<!\bmay )(?<!\bmight )(?<!\bcould )(?<!\bshould )(?<!\bwould )(?<!\bmust )\b(has|have|had)\s+(?:been\s+)?(?:\w+(?:ed|en)|" + IRREGULAR_PARTICIPLES + r")\b", re.I),
+     re.compile(r"(?<!\bmay )(?<!\bmight )(?<!\bcould )(?<!\bshould )(?<!\bwould )(?<!\bmust )\b(has|have|had)\s+(?:been\s+)?(?:" + NOT_PARTICIPLES + r"\w+(?:ed|en)|" + IRREGULAR_PARTICIPLES + r")\b", re.I),
      "Compound tense. Use simple past/present unless current relevance is the point (then keep and flag)."),
 ]
 
 # One word, one meaning: groups of verbs commonly rotated for the same action.
 # Only pairs where the members are genuinely interchangeable — error/fault/failure
-# are distinct concepts and stay out.
+# are distinct concepts and stay out. "correct" stays out too: it is most often
+# an adjective ("the correct value"), and the check has no part-of-speech tagging.
+# The finding is advisory for the same reason: "check" and "validate", or "get"
+# and "fetch", can name two different actions in one document.
 SYNONYM_GROUPS = [
     ("check", "verify", "confirm", "validate"),
     ("delete", "remove", "erase"),
@@ -77,7 +91,7 @@ SYNONYM_GROUPS = [
     ("stop", "halt", "terminate"),
     ("show", "display"),
     ("use", "utilize", "employ"),
-    ("fix", "repair", "correct"),
+    ("fix", "repair"),
     ("send", "transmit"),
     ("get", "retrieve", "fetch", "obtain"),
     ("change", "modify", "alter"),
@@ -2386,7 +2400,7 @@ def lint(text, filename="<stdin>"):
             first_base = present[0][1]
             for (lineno, col, match), base in present[1:]:
                 findings.append({"file": filename, "line": lineno, "col": col,
-                                 "rule": "synonym-rotation", "level": "advisory-free",
+                                 "rule": "synonym-rotation", "level": "advisory",
                                  "match": match,
                                  "message": f"'{base}' and '{first_base}' name the same action. Pick one and use it every time."})
     findings.extend(_dangling_conjunction_findings(text, filename))
@@ -2993,6 +3007,27 @@ def selftest():
     assert not any(f["rule"] == "synonym-rotation" for f in findings), findings
     findings, _ = lint("Check the figure. Then verify the exported file.")
     assert any(f["rule"] == "synonym-rotation" for f in findings), findings
+    # synonym rotation is advisory: the check cannot tell one action from two
+    assert all(f["level"] == "advisory" for f in findings if f["rule"] == "synonym-rotation"), findings
+    # "correct" is most often an adjective, so it is in no synonym group
+    findings, _ = lint("Fix the bug. The correct value is 3.")
+    assert not any(f["rule"] == "synonym-rotation" for f in findings), findings
+    # a word that ends in "ed" or "en" and is no participle is no passive or perfect form
+    findings, _ = lint("The light is red. The value is indeed 3. We have seven ports. "
+                       "They have open connections. We have fifteen hosts.")
+    assert not findings, findings
+    # a real participle next to such a word is still found
+    findings, _ = lint("The module is embedded. The limit was exceeded. They have opened the port.")
+    assert [f["rule"] for f in findings] == ["passive-voice", "passive-voice", "present-perfect"], findings
+    # phrasal verbs from the examples of this skill
+    for text in ("Take off the panel.", "It took off the cover.", "Figure out the cause.",
+                 "We found out the cause.", "Get rid of the file.", "Look into the failure.",
+                 "They came up with a plan.", "Wrap up the job.", "Ramp up the workers."):
+        findings, _ = lint(text)
+        assert [f["rule"] for f in findings] == ["phrasal-verb"], (text, findings)
+    # the same words as nouns or in other senses are no phrasal verb
+    findings, _ = lint("The takeoff weight is high. Find the output file.")
+    assert not any(f["rule"] == "phrasal-verb" for f in findings), findings
     # character references and link targets are markup, not prose
     findings, _ = lint("Press Ctrl&nbsp;C to stop &rarr; &#8594; &#x2192; now. "
                        "See [the docs](https://x.io/a;b) or <https://x.io/a;b>.")

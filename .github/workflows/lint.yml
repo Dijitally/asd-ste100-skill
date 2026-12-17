@@ -1,0 +1,25 @@
+name: lint
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the linter's built-in tests
+        run: python scripts/ste-lint.py --selftest
+      - name: Lint the edge-case fixture (two findings expected)
+        run: |
+          count=$(python scripts/ste-lint.py --json examples/linter-edge-cases.md | python -c 'import json,sys; print(json.load(sys.stdin)["hard_count"])' || true)
+          test "$count" = "2"
+      - name: Lint SKILL.md against its documented baseline
+        run: python scripts/ste-lint.py --baseline 34 SKILL.md
